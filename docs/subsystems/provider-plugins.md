@@ -104,6 +104,49 @@ WorkBuddy's check-in ([`workbuddy_checkin.go`](../../internal/provider/workbuddy
 
 Qoder plugins without `auth.checkin` still use [`qoder_checkin.go`](../../internal/provider/qoder_checkin.go) through the plugin's fetch. The server's `CLAIMABLE` status decides whether to claim; the local `[startAt, endAt)` check only recognizes an already-claimed campaign and its expiry, including one that crosses Beijing midnight. Successful results keep the active campaign's end in the optional `until` field of `qoder-checkin.json`. Scheduled checks reuse results from the same Beijing day for at most 30 minutes and never past that end, so a long campaign cannot hide new or reset campaigns indefinitely. The existing loop looks every 30 minutes and on a Beijing day change; a midnight refresh saves today's result for the Usage card and TUI. An `inactive` result is now asked again after 30 minutes rather than settled for the day; failures retain their existing retry schedule. A manual check-in always asks immediately. Saved results without `until` remain readable and use the same 30-minute refresh, with no migration needed. Other vendors and plugins with their own check-in retain their daily settlement.
 
+## A local resource bound to a sign-in
+
+A plugin that implements `auth.disposeResource(id)` opts into the account resource
+API in [host.js](../../internal/plugin/host.js) (`accountResource`). Check for
+`options?.resource` in `auth.action` and `auth.usage` for compatibility with
+older hosts. There is at most one live resource per account. Its ID is opaque
+and local to this installation. Keep the resource itself in the plugin's
+private storage. Never take an ID from a sign-in backup.
+
+- Only a card action may call `await resource.begin()`, after the user agrees.
+  This reserves a fresh ID for up to 150 seconds. On failure call
+  `await resource.revoke(id)`. The host also retires abandoned reservations.
+- Use `await resource.run(id, async signal => ...)` for cancellable work. The
+  signal covers caller cancellation and changes to the reservation. Watching
+  alone cannot guarantee the result is still current. When you call
+  `await resource.commit(id, publish)`, the host checks the sign-in and ID
+  again under the account file lock, calls the synchronous publication
+  function and activates a pending reservation.
+  Prepare the data beforehand. Only do a short local operation such as a rename
+  in `publish`. Never call the plugin client, wait for I/O or return a promise.
+- On later reads `await resource.active()` gives the live ID or undefined.
+  An unreadable sign-in or a changed account can reject any operation. Do
+  not use a cached ID after an error. A revoke retires just that ID without
+  changing the sign-in.
+
+The host keeps owner and sign-in fingerprints and random IDs beside the
+account file in `plugin-auth.json.resources/`, separate from its backup.
+A host-managed renewal of the same account carries a live resource forward.
+Replacement, duplicate merging, moving out, sign-out and changes through
+`EditAuth` retire the affected resources before writing the sign-ins.
+This includes [offline removal](../../internal/plugin/providers.go) and
+[EditAuth](../../internal/plugin/carry.go) via [retireResources](../../internal/plugin/resources.go).
+Do not share a resource-enabled configuration with a writer that lacks these
+checks, or restore this machine-local directory as part of a sign-in backup.
+
+On startup the host reconciles live records with the primary account file.
+Cleanup runs outside the lock and can be deferred until the owning plugin
+loads. Its hook must be idempotent. Delete only the named resource, even
+if the account now has a new one. Throw on failure so the host retries.
+[TestAccountResourceLifecycle](../../internal/plugin/resources_test.go) covers
+restart, renewal, replacement, abandoned reservations, revocation, backup
+restoration and late writes.
+
 ## A plugin's card actions
 
 A plugin's usage card can name buttons of the plugin's own (neighbads on X: a plugin could show its vendor's banked resets but nothing could use one). `auth.usage` answers `actions: [{id, label, confirm?, labels?, confirms?}]`, and the `auth` hook gains `action(getAuth, provider, {id, signal})`, which answers `{message?, messages?, url?}`. `labels`, `confirms` and `messages` are the same words by the app's language code (MiniMax's reset cards, CryptoSarom on X: the plugin's English alone in a Chinese window). The host passes `magpie.cardActions: true` in the plugin's input, for a plugin to feature-detect; a magpie without it ignores `actions` and never calls `action`.

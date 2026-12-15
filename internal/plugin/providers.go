@@ -1772,6 +1772,9 @@ func SignOut(ctx context.Context, provider, account string) error {
 	}
 	for k := range m {
 		if k == account || account == "" && ProviderOf(k) == provider {
+			if err := retireResources(k); err != nil {
+				return err
+			}
 			delete(m, k)
 		}
 	}

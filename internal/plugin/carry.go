@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -69,9 +70,20 @@ func EditAuth(f func(m map[string]json.RawMessage) (bool, error)) error {
 	if err != nil {
 		return err
 	}
+	before := make(map[string]json.RawMessage, len(m))
+	for key, value := range m {
+		before[key] = bytes.Clone(value)
+	}
 	ch, err := f(m)
 	if err != nil || !ch {
 		return err
+	}
+	for key, value := range before {
+		if !bytes.Equal(value, m[key]) {
+			if err := retireResources(key); err != nil {
+				return err
+			}
+		}
 	}
 	b, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {

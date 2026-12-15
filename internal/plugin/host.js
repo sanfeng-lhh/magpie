@@ -1395,38 +1395,252 @@ async function lockAuth() {
   }
 }
 
-// changeAuth runs change on the file as it is now, under the lock, and
-// writes it back when change says it changed it.
 let authQueue = Promise.resolve()
-function changeAuth(change) {
+function underAuthLock(fn) {
   const run = authQueue.then(async () => {
     const unlock = await lockAuth()
     try {
-      const { all, known } = await readAuthStateAsync()
-      // what another magpie saved since this host's last read
-      if (known) noteAuth(all)
-      const out = change(all)
-      // sign-ins that don't read are never written over with none: a
-      // sign-out of one of them waits for the file to be put right
-      if (out !== false && (known || Object.keys(all).length > 0)) {
-        await writeAuth(all)
-        noteAuth(all, true)
-        // read again at the next readAuth; one refused then (a file a
-        // scanner holds on Windows) gives what was written here, never
-        // the sign-ins from before it: a renewed token read back as the
-        // spent one is spent again
-        authSeen = { mtimeMs: -1, size: -1, ino: -1, raw: null, all }
-      }
-      return out
+      return await fn()
     } finally {
       unlock()
     }
   })
-  authQueue = run.then(
-    () => {},
-    () => {},
-  )
+  authQueue = run.then(() => {}, () => {})
   return run
+}
+
+// changeAuth runs change on the file as it is now, under the lock, and
+// writes it back when change says it changed it.
+function changeAuth(change, renewal) {
+  return underAuthLock(async () => {
+    const { all, known, own } = await readAuthStateAsync()
+    const before = { ...all }
+    // what another magpie saved since this host's last read
+    if (known) noteAuth(all)
+    const out = change(all)
+    // sign-ins that don't read are never written over with none: a
+    // sign-out of one of them waits for the file to be put right
+    if (out !== false && (known || Object.keys(all).length > 0)) {
+      await updateResources(own ? before : {}, all, renewal)
+      await writeAuth(all)
+      noteAuth(all, true)
+      // read again at the next readAuth; one refused then (a file a
+      // scanner holds on Windows) gives what was written here, never
+      // the sign-ins from before it: a renewed token read back as the
+      // spent one is spent again
+      authSeen = { mtimeMs: -1, size: -1, ino: -1, raw: null, all }
+    }
+    return out
+  })
+}
+
+// One optional plugin-owned resource per saved account. Only opaque IDs
+// and hashes live here, never in a sign-in or its recoverable backup.
+// Go's retireResources uses the same names under the same auth lock.
+const resourceHash = value => createHash("sha256").update(value).digest("hex")
+const resourceDir = () => authPath + ".resources"
+const resourcePath = (entry, state = entry.state) => path.join(resourceDir(), [entry.slot, entry.id, state].join("."))
+const resourceStamp = auth => resourceHash(JSON.stringify(auth))
+const resourceOwner = (provider, spec) => resourceHash(JSON.stringify([provider, spec]))
+const resourceAge = 150_000
+
+function resourceEntries() {
+  const dir = resourceDir()
+  const st = fs.lstatSync(dir, { throwIfNoEntry: false })
+  if (!st) return []
+  if (!st.isDirectory() || (process.platform !== "win32" && (st.uid !== process.getuid() || st.mode & 0o077))) {
+    throw new Error("invalid plugin resource directory")
+  }
+  const entries = []
+  for (const name of fs.readdirSync(dir)) {
+    const match = /^([0-9a-f]{64})\.([0-9a-f-]{36})\.(live|pending|retired)$/.exec(name)
+    if (match) entries.push({ slot: match[1], id: match[2], state: match[3] })
+  }
+  return entries
+}
+
+function resourceRecord(entry) {
+  const file = resourcePath(entry)
+  const st = fs.lstatSync(file)
+  if (!st.isFile() || st.size > 512 || st.nlink !== 1 ||
+      (process.platform !== "win32" && (st.uid !== process.getuid() || st.mode & 0o077))) {
+    throw new Error("invalid plugin resource")
+  }
+  const record = JSON.parse(fs.readFileSync(file, "utf8"))
+  if (record.id !== entry.id || record.slot !== entry.slot) throw new Error("wrong plugin resource")
+  return record
+}
+
+function retireResource(entry) {
+  fs.renameSync(resourcePath(entry), resourcePath(entry, "retired"))
+  queueMicrotask(cleanResources)
+}
+
+function reservationExpired(entry) {
+  return entry.state === "pending" && Date.now() - fs.lstatSync(resourcePath(entry)).mtimeMs >= resourceAge
+}
+
+// Retire even a replacement with identical credentials. Only a renewal
+// of this same sign-in can carry a live resource forward.
+async function updateResources(before, all, renewal) {
+  const entries = resourceEntries().filter(e => e.state !== "retired")
+  if (!entries.length) return
+  const keys = new Map(Object.keys(before).map(k => [resourceHash(k), k]))
+  for (const entry of entries) {
+    const key = keys.get(entry.slot)
+    if (key && before[key] === all[key]) continue
+    if (key && key === renewal && entry.state === "live" && all[key] &&
+        before[key].accountId === all[key].accountId && before[key].uid === all[key].uid) {
+      const record = resourceRecord(entry)
+      if (record.stamp === resourceStamp(before[key])) {
+        record.stamp = resourceStamp(all[key])
+        await writeDurable(resourcePath(entry), Buffer.from(JSON.stringify(record)))
+        continue
+      }
+    }
+    retireResource(entry)
+  }
+}
+
+const cleaning = new Set()
+let cleanupTimer
+function cleanResources(reconcile = false) {
+  // Never call a plugin while holding the auth lock. Failed cleanup stays
+  // on disk and is retried even if that account no longer exists.
+  void underAuthLock(async () => {
+    const jobs = []
+    const entries = resourceEntries()
+    // A restore or a crash between writing the resource and its sign-in
+    // must not leave an unusable binding in the way of fresh consent.
+    const current = new Map()
+    if (reconcile && entries.length) {
+      const { all, own } = await readAuthStateAsync()
+      if (own) for (const [key, auth] of Object.entries(all)) current.set(resourceHash(key), resourceStamp(auth))
+    }
+    const owners = new Map()
+    for (const [provider, { spec, auth }] of auths()) {
+      if (typeof auth.disposeResource === "function") owners.set(resourceOwner(provider, spec), auth)
+    }
+    for (const entry of entries) {
+      if (cleaning.has(entry.id) || (entry.state === "live" && !reconcile)) continue
+      let record
+      try {
+        record = resourceRecord(entry)
+      } catch {
+        // Never give a plugin an unverified ID or block other disposals.
+        continue
+      }
+      if (entry.state === "live") {
+        if (current.has(entry.slot) && current.get(entry.slot) === record.stamp) continue
+        retireResource(entry)
+        entry.state = "retired"
+      }
+      if (entry.state === "pending") {
+        if (!reservationExpired(entry)) {
+          retryCleanup()
+          continue
+        }
+        retireResource(entry)
+        entry.state = "retired"
+      }
+      const auth = owners.get(record.owner)
+      if (auth) jobs.push({ entry, auth })
+    }
+    return jobs
+  }).then(jobs => {
+    for (const { entry, auth } of jobs) {
+      if (cleaning.has(entry.id)) continue
+      cleaning.add(entry.id)
+      void inTime(() => auth.disposeResource(entry.id), 15_000, "resource cleanup")
+        .then(() => fs.rmSync(resourcePath(entry), { force: true }))
+        .catch(retryCleanup).finally(() => cleaning.delete(entry.id))
+    }
+  }).catch(retryCleanup)
+}
+
+function retryCleanup() {
+  cleanupTimer ??= setTimeout(() => {
+    cleanupTimer = undefined
+    cleanResources()
+  }, 60_000).unref()
+}
+
+// Only an explicit card action can prepare a resource. commit fences
+// a synchronous, local publication against concurrent account changes.
+function accountResource(provider, key, h, action, signal) {
+  if (typeof h?.auth?.disposeResource !== "function") return undefined
+  const owner = resourceOwner(provider, h.spec), slot = resourceHash(key)
+  const saved = authCopy(key)
+  if (!saved) return undefined
+  const stamp = resourceStamp(saved)
+  const checked = fn => underAuthLock(async () => {
+    const { all, own } = await readAuthStateAsync()
+    if (!own || !all[key] || resourceStamp(all[key]) !== stamp) throw new Error("sign-in changed")
+    const entries = resourceEntries().filter(e => {
+      if (e.slot !== slot || e.state === "retired") return false
+      if (!reservationExpired(e)) return true
+      retireResource(e)
+      return false
+    })
+    const matching = entries.filter(e => {
+      const r = resourceRecord(e)
+      return r.owner === owner && r.stamp === stamp
+    })
+    return fn(matching, entries)
+  })
+  let prepared
+  return {
+    active: () => checked(entries => entries.find(e => e.state === "live")?.id),
+    // Stop an in-flight request on removal, even from another process.
+    // Watching is advisory; commit always rechecks under the account lock.
+    async run(id, work) {
+      const controller = new AbortController()
+      const watcher = await checked(entries => {
+        signal?.throwIfAborted()
+        const entry = entries.find(e => e.id === id && (e.state === "live" || e.id === prepared))
+        if (!entry) throw new Error("resource revoked")
+        const stop = () => controller.abort()
+        // A metadata change or delayed create event can fire after we
+        // begin watching. Only losing the original binding cancels work.
+        const recheck = () => {
+          try {
+            const record = resourceRecord(entry)
+            if (record.owner === owner && record.stamp === stamp) return
+          } catch {}
+          stop()
+        }
+        return fs.watch(resourcePath(entry), { persistent: false }, recheck).on("error", stop)
+      })
+      try {
+        const stop = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal
+        stop.throwIfAborted()
+        return await work(stop)
+      } finally {
+        watcher.close()
+      }
+    },
+    begin: action ? () => checked(async (_, entries) => {
+      signal?.throwIfAborted()
+      if (entries.length) throw new Error("resource already in use")
+      const id = randomUUID()
+      fs.mkdirSync(resourceDir(), { mode: 0o700, recursive: true })
+      await writeDurable(resourcePath({ slot, id }, "pending"), Buffer.from(JSON.stringify({ slot, id, owner, stamp })))
+      prepared = id
+      retryCleanup()
+      return id
+    }) : undefined,
+    commit: (id, publish) => checked(entries => {
+      signal?.throwIfAborted()
+      const entry = entries.find(e => e.id === id && (e.state === "live" || e.id === prepared))
+      if (!entry) throw new Error("resource revoked")
+      publish()
+      if (entry.state === "pending") fs.renameSync(resourcePath(entry), resourcePath(entry, "live"))
+    }),
+    revoke: id => checked(entries => {
+      const entry = entries.find(e => e.id === id)
+      if (entry) retireResource(entry)
+    }),
+  }
 }
 
 async function setAuth(key, info) {
@@ -4029,7 +4243,7 @@ async function renewLocked(provider, key, a, was) {
     kept = await changeAuth((all) => {
       if (changed(all[key], was)) return false
       all[key] = { ...was, ...fields, type: "oauth" }
-    })
+    }, key)
   } catch (e) {
     unsaved.set(key, { secret: secretOf(was), fields })
     const why = `saving the renewed sign-in: ${e?.message ?? e}`
@@ -4161,13 +4375,16 @@ function usageOptions(signal, printOnly, asked = false, usageCmdOnly = false) {
 }
 
 async function usageOf(provider, account, signal, printOnly = false, asked = false, usageCmdOnly = false) {
-  const a = auths().get(provider)?.auth
+  const h = auths().get(provider)
+  const a = h?.auth
   if (typeof a?.usage !== "function") throw new Error(`${provider}'s plugin doesn't tell its usage`)
   const key = accountKey(provider, account)
   if (!readAuth()[key]) throw new Error("not signed in")
   await fresh(provider, key)
   const p = await infoOf(provider, key)
-  const u = (await inScope(provider, key, () => a.usage(async () => authCopy(key), JSON.parse(JSON.stringify(p)), usageOptions(signal, printOnly, asked, usageCmdOnly)))) ?? {}
+  const options = usageOptions(signal, printOnly, asked, usageCmdOnly)
+  const resource = accountResource(provider, key, h, false, signal)
+  const u = (await inScope(provider, key, () => a.usage(async () => authCopy(key), JSON.parse(JSON.stringify(p)), resource ? { ...options, resource } : options))) ?? {}
   const when = (v) => {
     if (v === undefined || v === null || v === "") return ""
     const d = new Date(typeof v === "number" && v < 1e11 ? v * 1000 : v)
@@ -4266,7 +4483,8 @@ async function action({ provider, account, proxy, id }, signal) {
 }
 
 async function actionOf(provider, account, id, signal) {
-  const a = auths().get(provider)?.auth
+  const h = auths().get(provider)
+  const a = h?.auth
   if (typeof a?.action !== "function") throw new Error(`${provider}'s plugin has no card actions`)
   const key = accountKey(provider, account)
   if (!readAuth()[key]) throw new Error("not signed in")
@@ -4275,7 +4493,8 @@ async function actionOf(provider, account, id, signal) {
   if (!(cardActionIDs.get(provider + "\x00" + key) ?? []).includes(id)) throw new Error(`the card doesn't have the action ${JSON.stringify(String(id))}`)
   await fresh(provider, key)
   const p = await infoOf(provider, key)
-  const r = (await inScope(provider, key, () => a.action(async () => authCopy(key), JSON.parse(JSON.stringify(p)), { id, ...(signal === undefined ? {} : { signal }) }))) ?? {}
+  const resource = accountResource(provider, key, h, true, signal)
+  const r = (await inScope(provider, key, () => a.action(async () => authCopy(key), JSON.parse(JSON.stringify(p)), { id, ...(resource ? { resource } : {}), ...(signal === undefined ? {} : { signal }) }))) ?? {}
   let url = ""
   try {
     if (typeof r.url === "string" && new URL(r.url).protocol === "https:") url = new URL(r.url).href
@@ -4448,7 +4667,7 @@ async function staleAccess(key, before) {
     const a = all[key]
     if (a?.type !== "oauth" || a.access !== before.access || a.refresh !== before.refresh) return false
     all[key] = { ...a, expires: 1 }
-  })
+  }, key)
   forgetAccount(key)
   return "kept"
 }
@@ -4609,6 +4828,7 @@ const handlers = {
     if (p.listMillis > 0) listWait = p.listMillis
     if (Number.isSafeInteger(p.lineMax) && p.lineMax > 0) wireLineMax = p.lineMax
     await loadPlugins(p.plugins ?? [])
+    if (fs.existsSync(resourceDir())) cleanResources(true)
     // from here on, when magpie holds this host as the one calls go to
     watchHeavy(p.heavy)
     const paths = new Map((p.plugins ?? []).filter((x) => x.path).map((x) => [x.spec, x.target]))
