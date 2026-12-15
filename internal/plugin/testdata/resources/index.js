@@ -36,6 +36,11 @@ export async function ResourceFixture({ directory }) {
       },
       async disposeResource(id) {
         if (fs.existsSync(path.join(directory, "hold-cleanup"))) throw new Error("busy")
+        const pause = path.join(directory, "pause-" + id)
+        if (fs.existsSync(pause)) {
+          fs.writeFileSync(path.join(directory, "disposing-" + id), "")
+          while (fs.existsSync(pause)) await new Promise(resolve => setTimeout(resolve, 10))
+        }
         fs.writeFileSync(path.join(directory, "disposed-" + id), "")
       },
     },

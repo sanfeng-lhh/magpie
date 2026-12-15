@@ -151,12 +151,13 @@ Do not share a resource-enabled configuration with a writer that lacks these
 checks, or restore this machine-local directory as part of a sign-in backup.
 
 On startup the host reconciles live records with the primary account file.
-Cleanup runs outside the lock and can be deferred until the owning plugin
-loads. Its hook must be idempotent. Delete only the named resource, even
+Sign-out records revocation before returning. It does not wait for plugin
+cleanup. Cleanup runs outside the lock and can be deferred until the owning
+plugin loads. Its hook must be idempotent. Delete only the named resource, even
 if the account now has a new one. Throw on failure so the host retries.
 [TestAccountResourceLifecycle](../../internal/plugin/resources_test.go) covers
 restart, renewal, replacement, abandoned reservations, revocation, backup
-restoration and late writes.
+restoration, late writes and signing in again while cleanup is still running.
 
 ## A plugin's card actions
 

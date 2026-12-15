@@ -95,6 +95,9 @@ func TestAccountResourceLifecycle(t *testing.T) {
 	if err := SignOut(ctx, provider, a); err != nil {
 		t.Fatal(err)
 	}
+	if Running() {
+		t.Fatal("offline sign-out started a plugin host")
+	}
 	if read(b) != other {
 		t.Fatal("offline removal affected another account")
 	}
@@ -198,8 +201,16 @@ func TestAccountResourceLifecycle(t *testing.T) {
 		t.Fatalf("metadata change stopped a live request: %v", err)
 	case <-time.After(200 * time.Millisecond):
 	}
-	if err := SignOut(ctx, provider, key); err != nil {
+	// Keep disposal pending until sign-out returns and the same account
+	// has a new resource. The deadline precedes the hook's 15s timeout.
+	pause := filepath.Join(dir, "pause-"+id)
+	if err := os.WriteFile(pause, nil, 0o600); err != nil {
 		t.Fatal(err)
+	}
+	out, cancelOut := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelOut()
+	if err := SignOut(out, provider, key); err != nil {
+		t.Fatalf("sign-out with cleanup paused: %v", err)
 	}
 	if err := <-heldResult; err == nil || ctx.Err() != nil {
 		t.Fatalf("request not invalidated by sign-out: %v", err)
@@ -207,7 +218,25 @@ func TestAccountResourceLifecycle(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "published")); !os.IsNotExist(err) {
 		t.Fatal("retired resource published a result")
 	}
+	waitFor(t, "cleanup to start", func() bool {
+		_, err := os.Stat(filepath.Join(dir, "disposing-"+id))
+		return err == nil
+	})
+	if saved, err := AuthEntries(); err != nil || saved[key] != nil {
+		t.Fatalf("sign-out did not remove the account while cleanup was paused: %v", err)
+	}
+	key = add("gamma")
+	fresh := start(key)
+	if fresh == id {
+		t.Fatal("reused a resource awaiting disposal")
+	}
+	if err := os.Remove(pause); err != nil {
+		t.Fatal(err)
+	}
 	disposed(id)
+	if read(key) != fresh {
+		t.Fatal("late cleanup affected the new sign-in")
+	}
 	// Backup recovery may restore the account, never its resource.
 	key = add("delta")
 	id = start(key)
