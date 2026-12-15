@@ -141,8 +141,9 @@ func plainUnavailable(c candidate, status int, body []byte) bool {
 	default:
 		return false
 	}
+	_, refused := policyRefusal(body)
 	return failureOf(c, status, body) == failOther && !vendorOverloaded(status, body) &&
-		!modelRefused(status, body) && !codexReset(status, body) && !protectionRefused(status, body) &&
+		!modelRefused(status, body) && !codexReset(status, body) && !protectionRefused(status, body) && !refused &&
 		!bodyHas(body, didNotStream) && !unansweredWords.Match(body) && refusalWords(status, body) != ""
 }
 
@@ -372,16 +373,10 @@ func creditBackoff(id string, header http.Header, body []byte, now time.Time) (d
 	return creditLadder[min(n, len(creditLadder))-1], "credit", n, true
 }
 
-// pointsSpent: AStudio's (iFlytek Astron Studio) 429 for an account
-// whose points are spent, "Astron points exhausted" (煮酒 on Discord: on
-// DeepSeek, GLM-5.2 and Auto, which spend 通用积分). It names no credit or
-// quota, so it read as a rate limit: the account was asked again and
-// again, the request held for the provider's patience, and the agent told
-// it was rate limited. Points are the account's money, as a wallet's
-// balance is (creditWords, brokeWords). Only Astron's words: "points
-// exhausted" alone is also a rate limiter's (rate-limiter-flexible counts
-// requests as points), which a moment does mend.
-const pointsSpent = `\bastron points exhausted\b`
+// pointsSpent: AStudio's 429 for an account whose points are spent,
+// "Astron points exhausted": the account's money, as a wallet's balance is
+// (creditWords, brokeWords). provider.PointsSpent owns the words.
+const pointsSpent = provider.PointsSpent
 
 // allowanceSpent: words saying an allowance is used up, in either order
 // ("You've used this period's free allowance", "allowance exhausted"),
@@ -1978,9 +1973,10 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 	now := time.Now()
 	d := fallbackCooldown
 	why := failureOf(c, status, body)
-	if imageSizeLimitRefused(status, body) {
-		// The provider is fine for smaller images; only this request's image
-		// exceeds its limit, so a group may try a sibling without cooling it.
+	if imageLimitRefused(status, body) {
+		// The provider is fine for smaller or fewer images (#7870, #10284);
+		// only this request exceeds its cap, so a group may try a sibling
+		// without cooling it.
 		return Rest{Why: why, Status: status, By: "off", Until: now}
 	}
 	if why == failOther && azureSuspended(c, status) {
@@ -2074,11 +2070,10 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		// none is set aside and the failure counts nowhere
 		return Rest{Why: why, Status: status, By: "off", Until: now}
 	}
-	if status == http.StatusBadRequest || status == http.StatusForbidden || status == http.StatusUnprocessableEntity {
-		// a 403 too: Factory's usage policy check refuses at 403
-		// (content_policy_rejected), which failureOf alone reads as the
-		// account's; and a 422, NVIDIA NIM's content safety screening
-		// (nimScreened)
+	if status >= http.StatusBadRequest {
+		// 400, 403 (Factory's content_policy_rejected), 422 (NVIDIA NIM's
+		// content safety screening), 451, or a 502 wrapping Anthropic's
+		// safeguards refusal (#10216): read from the vendor's error object
 		if _, ok := policyRefusal(body); ok {
 			// the safety filter refused the request's content (#3274:
 			// Codex's 400 cyber_policy), read from the vendor's error
@@ -3460,6 +3455,16 @@ type seatPrice struct {
 	peak           bool
 }
 
+func seatPriceOf(c candidate, set settings.Settings, at time.Time) (seatPrice, bool) {
+	pr, ok := c.p.PriceAt(set, c.model, at)
+	if !ok {
+		return seatPrice{}, false
+	}
+	peak := pr.Peak.At(at)
+	pr = pr.In(at)
+	return seatPrice{in: pr.Input, out: pr.Output, cache: pr.CacheRead, peak: peak}, true
+}
+
 type allowanceKey struct {
 	rest, model string
 }
@@ -3729,14 +3734,12 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 		set, at := settings.Shared(), priceClock()
 		wg.price = map[string]seatPrice{}
 		for i, c := range cs {
-			pr, ok := c.p.PriceAt(set, c.model, at)
+			pr, ok := seatPriceOf(c, set, at)
 			if !ok {
 				continue
 			}
-			peak := pr.Peak.At(at)
-			pr = pr.In(at)
-			seats[i].Priced, seats[i].Cost, seats[i].CacheCost = true, pr.Input+pr.Output, pr.CacheRead
-			wg.price[c.restID()] = seatPrice{in: pr.Input, out: pr.Output, cache: pr.CacheRead, peak: peak}
+			seats[i].Priced, seats[i].Cost, seats[i].CacheCost = true, pr.in+pr.out, pr.cache
+			wg.price[c.restID()] = pr
 		}
 	}
 	if st.ByWindow {

@@ -7,12 +7,15 @@
 // usage — and those that can't take a request after them, saying why.
 // Picking another routing asks again, once; one the request decides says
 // so instead of an order. At 420px and 1024px, in every language,
-// Chromium and WebKit.
+// Chromium and WebKit. At 420px the routing's segments sit below the
+// window: the reader wheels them into sight (reach), since the page puts
+// back a scroll that isn't theirs (#10109).
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { reach } = require("./reader.cjs");
 
 const assets = path.resolve(process.env.MAGPIE_ASSETS || path.join(__dirname, "../assets"));
 const LANGS = ["en", "zh", "zh-TW", "ja", "de"];
@@ -37,7 +40,7 @@ const PLANS = {
   order: { routing: "order", rows: [{ ...SMALL, member: "group/duo" }, SMALL, { ...BIG, member: "group/duo", rest: { why: "rate", until: later(9) } }] },
 };
 
-function serve(lang, posts) {
+function serve(lang, posts, planOverride) {
   const state = { agents: [{ id: "codex", name: "Codex", path: "/test/codex", fields: [] }], profiles: [], settings: { lang, theme: "light" } };
   const groups = () => ({ models, pools: [], deciders: [], found: true, links: {}, from: {},
     groups: [{ id: "duo", name: "Duo", members, routing: "cheap", ready: true, memberInfo: members.map((id) => ({ id, ready: true })) },
@@ -59,7 +62,8 @@ function serve(lang, posts) {
     if (url.pathname === "/api/groups/plan") {
       const b = JSON.parse(r.request().postData() || "{}");
       posts.push(b.group);
-      return json(PLANS[b.group.routing] || { routing: b.group.routing, rows: [] });
+      const next = planOverride?.(b.group);
+      return json(next || PLANS[b.group.routing] || { routing: b.group.routing, rows: [] });
     }
     if (url.pathname === "/api/providers") return json({ providers: [], presets: [], excluded: [], gateway: { running: true, window: true, url: "http://127.0.0.1:3999" } });
     if (url.pathname.startsWith("/api/")) return json({});
@@ -104,7 +108,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // a routing picked, held mid-window: the editor's Save bar sits over its foot
         const pick = async (v) => {
           const b = ed.locator(".segs", { has: page.locator('.opt[data-seg="fit"]') }).locator(`.opt[data-seg="${v}"]`);
-          await b.evaluate((x) => x.scrollIntoView({ block: "center" }));
+          await reach(page, b);
           await b.click();
         };
         const rows = box.locator(".rt-gplan-list > li");
@@ -206,6 +210,47 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       });
     }
   }
+}
+
+// Returning to an open group editor after editing a provider's rate window
+// or price on Providers re-asks /api/groups/plan (enocxzlw on X): before,
+// the memoized draft key stayed the same and the preview kept stale prices.
+for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  test(`${engine} zh 1024px: returning from Providers refreshes an open Cheapest preview`, async (t) => {
+    const errors = [], posts = [];
+    let scaled = false;
+    const planFor = () => scaled
+      ? { routing: "cheap", rows: [{ ...BIG, price: { input: 3, output: 15 } }, { ...SMALL, price: { input: 50, output: 100 } }] }
+      : { routing: "cheap", rows: [{ ...SMALL, price: { input: 0.5, output: 1 } }, { ...BIG, price: { input: 3, output: 15 } }] };
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    const page = await (await browser.newContext({ viewport: { width: 1024, height: 1400 } })).newPage();
+    t.after(() => browser.close());
+    page.setDefaultTimeout(5000);
+    page.setDefaultNavigationTimeout(60000);
+    page.on("pageerror", (e) => { if (!/^ResizeObserver loop/.test(e.message)) errors.push(e.stack || e.message); });
+    await page.route("**/*", serve("zh", posts, planFor));
+    await page.goto("http://magpie.test/?view=groups");
+    await page.locator('.rt-group[data-id="duo"]').click();
+    const ed = page.locator('.rt-gedit[data-gslot="duo"]');
+    await settled(ed);
+    const rows = ed.locator(".rt-gplan-list > li");
+    await rows.nth(1).waitFor();
+    assert.equal(posts.length, 1);
+    assert.deepEqual(await rows.locator(".mn").allTextContents(), ["Beta · small", "Alpha · big"]);
+
+    // Leave to Providers without closing the clean group editor, turn on
+    // Beta's ×100 rate window, and switch back to Routing groups.
+    await page.evaluate(() => window.show("providers"));
+    scaled = true;
+    await page.evaluate(() => window.show("groups"));
+    await page.waitForFunction(() => document.querySelector(".rt-gplan-list > li .mn")?.textContent === "Alpha · big");
+    await settled(ed.locator(".rt-gplan"));
+    assert.equal(posts.length, 2);
+    assert.deepEqual(await rows.locator(".mn").allTextContents(), ["Alpha · big", "Beta · small"]);
+    const secondFact = await rows.nth(1).locator("em").textContent();
+    assert.match(secondFact, /\$50\.00.*\$100\.00/);
+    assert.deepEqual(errors, []);
+  });
 }
 
 test("every word the preview says is in each language", async () => {

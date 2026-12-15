@@ -277,6 +277,12 @@ type SubscriptionQuota struct {
 	// account's balance with others (balance_shared.go): the name of the
 	// first of them, whose card shows it once for all
 	SharedBalance string `json:"sharedBalance,omitempty"`
+	// CreditsPool is set on each ChatGPT account whose Balance is its
+	// workspace's credits, another account of that workspace being signed
+	// in too (credits_pool.go): the name of the first of them, the same on
+	// each, so a sum counts the credits once. Set as cards are handed out,
+	// never cached.
+	CreditsPool string `json:"creditsPool,omitempty"`
 	// SamePlan is set on a ChatGPT API account's row in the account lists
 	// (LoginUsageShown) that shows the reading of the Codex account that
 	// is the same ChatGPT account: that Codex account's user, whose card
@@ -517,25 +523,35 @@ func SubscriptionUsage(ctx context.Context) []SubscriptionQuota {
 		})
 	}
 	pending := c.pending
+	if have || pending == nil {
+		// answered from the copy as it stood when it was found kept, taken
+		// in the same hold (c.data is only ever replaced, never changed in
+		// place): taken after letting go, a refresh landing in between
+		// (one with no account replaces every card) or an account change
+		// emptying the cache (forgetAccountCaches) was the answer, and a
+		// kept copy came back as no card at all (#10132)
+		data := c.data
+		c.Unlock()
+		return withDailyCredits(withHeardClaudeCards(visibleQuotas(data)), time.Now())
+	}
 	c.Unlock()
-	if !have && pending != nil {
-		select {
-		case <-pending:
-		case <-ctx.Done():
-			// the caller stopped waiting before the first read since
-			// magpie started landed: a new `magpie quota` process, whose
-			// 15 seconds ran out while an account was still being read.
-			// Nothing said meant every account's card was gone, and the
-			// CLI then called the provider a key with no balance endpoint
-			// (#9061). What was kept stands, saying it wasn't read now.
-			out := visibleQuotas(stillReading(keptCards()))
-			return withDailyCredits(withHeardClaudeCards(out), time.Now())
-		}
+	// nothing kept: the read under way is waited for
+	select {
+	case <-pending:
+	case <-ctx.Done():
+		// the caller stopped waiting before the first read since
+		// magpie started landed: a new `magpie quota` process, whose
+		// 15 seconds ran out while an account was still being read.
+		// Nothing said meant every account's card was gone, and the
+		// CLI then called the provider a key with no balance endpoint
+		// (#9061). What was kept stands, saying it wasn't read now.
+		out := visibleQuotas(stillReading(keptCards()))
+		return withDailyCredits(withHeardClaudeCards(out), time.Now())
 	}
 	c.Lock()
-	out := visibleQuotas(c.data)
+	data := c.data
 	c.Unlock()
-	return withDailyCredits(withHeardClaudeCards(out), time.Now())
+	return withDailyCredits(withHeardClaudeCards(visibleQuotas(data)), time.Now())
 }
 
 // errStillReading is a card's ReadError when its reading kept stands in
@@ -878,17 +894,10 @@ func perLogin(ctx context.Context, ls []Login, face cardFace) []func() Subscript
 	return out
 }
 
+// accountJSON reads an account's JSON at url into dst, tried again when
+// the way to the vendor fails under it (accountGet).
 func accountJSON(ctx context.Context, url, token string, headers map[string]string, dst any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/json")
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	res, err := Keyed(http.DefaultClient).Do(req)
+	res, err := accountGet(ctx, url, token, headers)
 	if err != nil {
 		return err
 	}

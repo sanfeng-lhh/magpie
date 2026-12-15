@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -35,6 +36,10 @@ type usageSniffer struct {
 	end jsonEnd
 	// served: the model the reply says answered it, the last it named
 	served string
+	// servedHead: the model a stream event's headers named, as the
+	// ChatGPT backend says the model that ran the turn (servedInEvent);
+	// it wins over the model the reply's body names
+	servedHead string
 	// ended: the stream's last event went by (message_stop, [DONE],
 	// response.completed …) or an error that ends it
 	ended bool
@@ -82,37 +87,42 @@ func (s *usageSniffer) write(b []byte) {
 		s.buf = append(s.buf, b...)
 		return
 	}
-	buf := append(s.buf, b...)
-	rest := buf
-	// what was held before b has no line end: a line of megabytes isn't
-	// searched again from its start on every write
-	from := len(buf) - len(b)
+	// a write's whole lines are read where they are; only a line begun in
+	// an earlier write is held, and joined to its end. Every write was
+	// copied after what was held, ~50 KB of a long reply's buffer.
+	if len(s.buf) > 0 {
+		i := bytes.IndexByte(b, '\n')
+		if i < 0 {
+			s.buf = append(s.buf, b...)
+			s.runaway()
+			return
+		}
+		s.buf = append(s.buf, b[:i]...)
+		s.line(bytes.TrimSuffix(s.buf, []byte{'\r'}))
+		// a buffer a long line grew past 64 KB is let go
+		if cap(s.buf) > 64<<10 {
+			s.buf = nil
+		} else {
+			s.buf = s.buf[:0]
+		}
+		b = b[i+1:]
+	}
 	for {
-		i := bytes.IndexByte(rest[from:], '\n')
+		i := bytes.IndexByte(b, '\n')
 		if i < 0 {
 			break
 		}
-		i += from
-		s.line(bytes.TrimSuffix(rest[:i], []byte{'\r'}))
-		rest = rest[i+1:]
-		from = 0
+		s.line(bytes.TrimSuffix(b[:i], []byte{'\r'}))
+		b = b[i+1:]
 	}
-	// once a line is read, what is left of the next (a part of b, so
-	// never more than this write) goes to the buffer's front, and the
-	// next write appends into the room the read lines leave: sliding the
-	// buffer forward wore its room away, and a new one was made every few
-	// writes of a reply. A buffer a long line grew past 64 KB is let go
-	switch {
-	case len(rest) == len(buf):
-		s.buf = buf
-	case cap(buf) <= 64<<10:
-		s.buf = buf[:copy(buf, rest)]
-	case len(rest) == 0:
-		s.buf = nil
-	default:
-		s.buf = bytes.Clone(rest)
-	}
-	if len(s.buf) > sniffEventMost { // a runaway line is not one we can use
+	s.buf = append(s.buf, b...)
+	s.runaway()
+}
+
+// runaway lets go of a held line past sniffEventMost: it is not one we can
+// use.
+func (s *usageSniffer) runaway() {
+	if len(s.buf) > sniffEventMost {
 		if s.probe != nil {
 			s.probe.invalid = true
 		}
@@ -365,6 +375,11 @@ func (s *usageSniffer) parse(b []byte) {
 			}
 			s.saw(v.Response.Model)
 			s.saw(v.Model)
+			if s.sse && (v.Type == "response.metadata" || v.Type == "response.created") {
+				if m := servedInEvent(b); m != "" {
+					s.servedHead = kept(s.servedHead, m)
+				}
+			}
 			if v.Response.Usage != nil {
 				s.u.add(v.Response.Usage.usage())
 			} else if v.Usage != nil {
@@ -686,7 +701,7 @@ func (s *usageSniffer) usage() Usage {
 		s.buf = nil
 	}
 	u := s.u
-	u.Served = s.served
+	u.Served = cmp.Or(s.servedHead, s.served)
 	u.searches = s.found.count()
 	return u
 }

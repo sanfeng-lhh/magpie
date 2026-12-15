@@ -41,6 +41,10 @@ import (
 // auto-review on the session's own model.
 const CodexAutoReviewSession = "session"
 
+// CodexImagesSession is the CodexImages that draws Codex's image tool on
+// the provider the conversation's turn went to.
+const CodexImagesSession = "session"
+
 // CodexSubagentLead is CodexSubagentModel's value that puts every Codex
 // subagent on the model its lead's own turns go on, whatever the lead
 // names for it in spawn_agent.
@@ -432,6 +436,13 @@ type Settings struct {
 	// refused, and the gateway still listens on loopback alone. This
 	// computer's own (KeepOwn), as LAN is.
 	Tunnels bool `json:"tunnels,omitempty"`
+	// LocalKey asks a key of this computer's own callers too (mrchi110108
+	// on X): a request on loopback is answered only with the key magpie
+	// made for this computer (gateway.LocalKey, which it writes into every
+	// agent it connects) or an enabled gateway key, not with any token as
+	// it is otherwise. Off by default. This computer's own (KeepOwn), as
+	// LAN is.
+	LocalKey bool `json:"localKey,omitempty"`
 	// HTTPS serves the gateway and magpie web's page to other computers
 	// over https:// (zhangly1 on X: Claude on another computer on the LAN
 	// needed https), with the certificate imported in Settings (kept in
@@ -767,6 +778,13 @@ type Settings struct {
 	// 100 MiB of its own, and a 512 MiB service was OOM-killed (#2956).
 	// It is this machine's, not taken from another's settings.
 	ClaudeRunsMost int `json:"claudeRunsMost,omitempty"`
+	// ClaudeCodeNoDownload turns off magpie's own download of Claude Code
+	// (Download Claude Code automatically, in the Claude subscription's
+	// Advanced; Alex on Discord): magpie then downloads none, and runs
+	// only a Claude Code the user installed. Off by default, so the
+	// download happens as before. It is this machine's (a container
+	// downloads, a desktop needn't), not taken from another's settings.
+	ClaudeCodeNoDownload bool `json:"claudeCodeNoDownload,omitempty"`
 	// RefusalRetries is how many more times a request the vendor's safety
 	// filter refused, with nothing said, is asked of another account or
 	// routing group member (#248), unset for every one left. 0 hands the
@@ -821,9 +839,16 @@ type Settings struct {
 	// puts it in as it quits, and Settings' version row still offers it.
 	NoUpdatePill bool   `json:"noUpdatePill,omitempty"`
 	UpdateSkip   string `json:"updateSkip,omitempty"`
-	// NoWhatsNew keeps the release notes from opening by themselves after
-	// an update (Alex on Discord); Settings' What's new row still opens
-	// them.
+	// WhatsNew is when the release notes open by themselves (humorce on
+	// Discord): "off" never, "before" in the ask before a restart to
+	// update, "after" once the update has started; "" is not chosen, read
+	// through WhatsNewWhen. Settings' What's new row opens them whatever
+	// it says.
+	WhatsNew string `json:"whatsNew,omitempty"`
+	// NoWhatsNew is the switch WhatsNew took the place of (Alex on
+	// Discord): true kept the notes from opening after an update. It is
+	// still read when WhatsNew is not chosen, and kept true with WhatsNew
+	// off, for a magpie from before WhatsNew.
 	NoWhatsNew bool `json:"noWhatsNew,omitempty"`
 	// NoAutoUpdate stops magpie asking for a newer version by itself, and
 	// so downloading one (#472): only Settings' Check, or magpie update,
@@ -1251,6 +1276,14 @@ type Settings struct {
 	// model when that is one of magpie's, not on codex-auto-review through
 	// the ChatGPT sign-in (cybercaius on Discord).
 	CodexAutoReview string `json:"codexAutoReview,omitempty"`
+	// CodexImages is where Codex's own image tool (image_gen, sent to the
+	// ChatGPT backend's /images/generations and /images/edits) draws, when
+	// Codex reaches magpie at /backend-api/codex: "" on the ChatGPT
+	// accounts as before, CodexImagesSession on the provider the turn
+	// went to, or an image model's id (provider/model, group/<id>). A
+	// provider reached with an API key is sent the call at its own API
+	// as Codex sent it, its model mapped (kaitalinq on Discord).
+	CodexImages string `json:"codexImages,omitempty"`
 	// CodexSubagentModel is the model the gateway puts every subagent
 	// Codex spawns on (a request x-openai-subagent names collab_spawn),
 	// whatever model its lead asked for in spawn_agent: a model a ChatGPT
@@ -1589,6 +1622,11 @@ type Settings struct {
 	// its ChatGPT subscription leaves them out of its picker (#2530)
 	// unless they are here (provider.OwnModelsLeftOut).
 	OwnModelsShown []string `json:"ownModelsShown,omitempty"`
+	// PickerTiersHidden are the agents, by id, whose /model picker omits
+	// the extra tier rows (opus, sonnet, haiku, fable) when the built-in
+	// lineup is replaced (sleepy_shibe on Discord). Only Claude Code's is
+	// read; absent means tier rows stay on by default.
+	PickerTiersHidden []string `json:"pickerTiersHidden,omitempty"`
 	// AgentEfforts are the reasoning efforts the gateway asks for on an
 	// agent's requests, by agent id, for an agent whose own config can't
 	// carry one (Cursor Private Inference, #1003): one of the levels in
@@ -1891,6 +1929,27 @@ const AnyProvider = "*/"
 // at once.
 const UpdateStable = "stable"
 
+// WhatsNew's values: when the release notes open by themselves.
+const (
+	WhatsNewOff    = "off"
+	WhatsNewBefore = "before"
+	WhatsNewAfter  = "after"
+)
+
+// WhatsNewWhen is when the release notes open by themselves: WhatsNew as
+// chosen; not chosen, off for the old switch turned off (NoWhatsNew), else
+// before, as they opened before WhatsNew. The old switch on is the same as
+// never touched in the file (omitempty), so it is the default.
+func (s Settings) WhatsNewWhen() string {
+	switch {
+	case s.WhatsNew != "":
+		return s.WhatsNew
+	case s.NoWhatsNew:
+		return WhatsNewOff
+	}
+	return WhatsNewBefore
+}
+
 // UpdateDaily is UpdateChannel's Daily: a version a day, the newest that
 // passed its tests and has all its files, an urgent one at once.
 const UpdateDaily = "daily"
@@ -2178,6 +2237,8 @@ var (
 	// UpdateChannels are UpdateChannel's values: every version, Daily,
 	// Stable.
 	UpdateChannels = []string{"", UpdateDaily, UpdateStable}
+	// WhatsNewWhens are WhatsNew's values; "" is not chosen (WhatsNewWhen).
+	WhatsNewWhens = []string{"", WhatsNewOff, WhatsNewBefore, WhatsNewAfter}
 	// ImageResolutions are ImageResolution's values; "" is the model's own
 	ImageResolutions = []string{"", "1K", "2K", "4K"}
 	// UpdateEveries are UpdateEvery's values, in minutes.
@@ -2452,6 +2513,7 @@ func (s Settings) Compact() int {
 // in, the quick panel's shortcut, the names and icons given to clients
 // (ClientLooks), whether the local masking model is on
 // (it is downloaded on this computer alone), how many Claude Code processes may run (its memory),
+// whether magpie downloads Claude Code here,
 // whether every agent's telemetry is off (in this computer's files),
 // and what the menu bar or tray shows beside magpie's icon (yoooo on
 // Discord: usage turned off on a Mac came back from a Windows box that
@@ -2479,7 +2541,7 @@ func (s *Settings) KeepOwn(cur Settings) {
 	s.QuotaReads, s.QuotaEvery = cur.QuotaReads, cur.QuotaEvery
 	s.NoAccountDiscovery = cur.NoAccountDiscovery
 	s.LAN, s.AllowIPs, s.MTLS, s.HTTPS = cur.LAN, cur.AllowIPs, cur.MTLS, cur.HTTPS
-	s.Tunnels = cur.Tunnels
+	s.Tunnels, s.LocalKey = cur.Tunnels, cur.LocalKey
 	s.DesktopGateway = cur.DesktopGateway // an address of this computer
 	s.RouterNote, s.RouterAllTools, s.RouterNoCode = cur.RouterNote, cur.RouterAllTools, cur.RouterNoCode
 	s.MCPTelemetry = cur.MCPTelemetry
@@ -2493,6 +2555,7 @@ func (s *Settings) KeepOwn(cur Settings) {
 	s.RedactModelDir = cur.RedactModelDir       // a folder of this computer's
 	s.RedactModelDevice = cur.RedactModelDevice // a GPU of this computer's
 	s.ClaudeRunsMost = cur.ClaudeRunsMost
+	s.ClaudeCodeNoDownload = cur.ClaudeCodeNoDownload
 	s.RequestArchiveLocal, s.RequestArchiveLocalMB = cur.RequestArchiveLocal, cur.RequestArchiveLocalMB
 	s.AgentsHere = cur.AgentsHere
 	s.ClientLooks = cur.ClientLooks // the clients' words and icons are this computer's
@@ -3073,6 +3136,18 @@ func SetTunnels(on bool) error {
 	return save(s, false)
 }
 
+// SetLocalKey sets LocalKey alone, from what the file holds now. A
+// settings file that can't be read is left as it is, with the error.
+func SetLocalKey(on bool) error {
+	defer lockFile()()
+	s, err := loadChecked()
+	if err != nil {
+		return err
+	}
+	s.LocalKey = on
+	return save(s, false)
+}
+
 // SetHTTPS sets HTTPS alone, from what the file holds now. A settings
 // file that can't be read is left as it is, with the error.
 func SetHTTPS(on bool) error {
@@ -3462,6 +3537,9 @@ func saveOwn(s Settings, recording, reads bool) error {
 	if !slices.Contains(UpdateEveries, s.UpdateEvery) {
 		return fmt.Errorf("magpie checks for updates every %v minutes, not %d", UpdateEveries, s.UpdateEvery)
 	}
+	if !slices.Contains(WhatsNewWhens, s.WhatsNew) {
+		return fmt.Errorf("the release notes open %q, %q or %q, not %q", WhatsNewOff, WhatsNewBefore, WhatsNewAfter, s.WhatsNew)
+	}
 	if !slices.Contains(UpdateChannels, s.UpdateChannel) {
 		return fmt.Errorf("the update channel is %q, %q or empty (every version), not %q", UpdateStable, UpdateDaily, s.UpdateChannel)
 	}
@@ -3624,6 +3702,10 @@ func saveOwn(s Settings, recording, reads bool) error {
 	s.CodexAutoReview = strings.TrimSpace(s.CodexAutoReview)
 	if s.CodexAutoReview != "" && s.CodexAutoReview != CodexAutoReviewSession && !strings.Contains(s.CodexAutoReview, "/") {
 		return fmt.Errorf("the model for Codex's auto-review must be a model's id such as openai/gpt-5-mini, not %q", s.CodexAutoReview)
+	}
+	s.CodexImages = strings.TrimSpace(s.CodexImages)
+	if s.CodexImages != "" && s.CodexImages != CodexImagesSession && !strings.Contains(s.CodexImages, "/") {
+		return fmt.Errorf("the model for Codex's image generation must be an image model's id such as openai/gpt-image-2, or session, not %q", s.CodexImages)
 	}
 	s.CodexSubagentModel = strings.TrimSpace(s.CodexSubagentModel)
 	if s.CodexSubagentModel != "" && s.CodexSubagentModel != CodexSubagentLead && !strings.Contains(s.CodexSubagentModel, "/") {

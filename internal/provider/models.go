@@ -443,7 +443,7 @@ func (p Provider) RefetchTaking(ctx context.Context) (ms []catalog.Model, droppe
 	if err != nil || !p.ownList() || len(p.AutoInclude) == 0 {
 		return ms, dropped, nil, err
 	}
-	taken, terr := takeMatching(p.ID, func(id string) bool { return !before[id] })
+	taken, terr := takeMatching(p.ID, func(id string) bool { return !before[id] }, stampKept)
 	if terr != nil {
 		log.Println(p.ID + ": " + terr.Error())
 	}
@@ -565,7 +565,8 @@ func dropGonePicks(id string, before, now map[string]bool) ([]string, error) {
 		// the last pick left now: the wait for one starts
 		q.DelistedAt = time.Now()
 	}
-	return dropped, store(f)
+	// a list fetched: the user edited nothing (edited.go)
+	return dropped, storeKept(f)
 }
 
 // relistPicks puts back among q's picks those of its Delisted the list now
@@ -1771,7 +1772,7 @@ func (p Provider) setV1(base string) string {
 			}
 		}
 		if changed {
-			if err := store(f); err != nil {
+			if err := storeKept(f); err != nil { // learned, not the user's edit
 				return base
 			}
 		}
@@ -4536,7 +4537,7 @@ func KeptToAgent() []Entry {
 // id, so only the names the user gave are in it (ShownName, #8645).
 // Shared, only for reading.
 func ShownNames() map[string]string {
-	names := listedNames()
+	names := listedNames().models
 	s := HeldSettings()
 	if !s.IDNames {
 		return names
@@ -4552,18 +4553,30 @@ func ShownNames() map[string]string {
 	return out
 }
 
-// listedNames is ShownNames with Model IDs as names off.
-func listedNames() map[string]string {
-	return heldOf("shown names", func() map[string]string {
-		return keptOf("shown names", func() map[string]string {
-			out := map[string]string{}
+// ShownUpstreams names the provider behind each Remote magpie model whose
+// upstream names are on. Like ShownNames, it is keyed by the full model
+// reference and shared for reading only.
+func ShownUpstreams() map[string]string { return listedNames().upstreams }
+
+type listedModelNames struct {
+	models, upstreams map[string]string
+}
+
+// Collect both names in the same catalog pass, before applying IDNames.
+func listedNames() listedModelNames {
+	return heldOf("shown names", func() listedModelNames {
+		return keptOf("shown names", func() listedModelNames {
+			out := listedModelNames{models: map[string]string{}, upstreams: map[string]string{}}
 			for _, es := range [][]Entry{Served(), heldOffEntries()} {
 				for _, e := range es {
 					if e.Group != "" || e.Provider == nil {
 						continue
 					}
 					if name := cmp.Or(e.Plain, e.Name); name != "" && name != e.Model {
-						out[e.ID] = name
+						out.models[e.ID] = name
+					}
+					if by := e.upstream(); by != "" {
+						out.upstreams[e.ID] = by
 					}
 				}
 			}

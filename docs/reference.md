@@ -156,7 +156,7 @@ line; agents connected to magpie lose it when it quits.
 | Cline (CLI)  | `~/.cline/data/settings/providers.json` (`$CLINE_DIR`) | model, effort (magpie takes its openai-compatible provider) |
 | Qoder (CLI)  | `~/.qoder/settings.json` (`$QODER_CONFIG_DIR`) | model, effort (a `magpie` custom provider; needs a Qoder plan with BYOK) |
 | Qoder CN (CLI) | `~/.qoder-cn/settings.json` (`$QODERCN_CONFIG_DIR`) | model, effort (as Qoder; its own accounts, a Qoder CN plan with BYOK) |
-| Grok Build   | `~/.grok/config.toml` (`$GROK_HOME`) | model, effort |
+| Grok Build CLI | `~/.grok/config.toml` (`$GROK_HOME`) | model, effort |
 | Kigi         | `~/.kigi/config.toml` (`$KIGI_SHARE_DIR`) | model, effort (Grok Build's tables; Kigi is its fork) |
 | Grok App     | `agent-home/config.toml` in its data folder (`$GROK_APP_HOME`, else `~/Library/Application Support/com.grokapp.grok-app`, `%APPDATA%\grokapp\grok-app\data`, `$XDG_DATA_HOME/grok-app`, or `~/.grok-app`) | model (a `[model.magpie]` custom provider under Accounts, with magpie's models and their effort levels in `app_models`; the route, `[models] default`, stays until the user presses Use on magpie there (one of the App's own routes picked in magpie is written as the route, and magpie's channel goes); a route an older magpie set to `magpie` is put back once; Disconnect drops the channel and puts the route back only if it is still `magpie`, else the one it was on before Connect if none is left; a model or default effort picked in the App kept; instructions, MCP and skills are the Library's Grok App row on agent-home; RTK has no hook for it or for Grok Build) |
 | ZCode        | `~/.zcode/v2/provider_config.json` and `config.json`, under the data folder moved in ZCode's settings (`dataBaseDir`); `~` is `$HOME` when set, on Windows too, as ZCode reads it before `%USERPROFILE%` | provider (magpie's models in ZCode's picker) |
@@ -381,7 +381,7 @@ magpie provider models deepseek +deepseek-v4 -deepseek-chat   # expose one more,
 magpie provider models deepseek a b c   # the whole list of models to expose, replacing it (all: the default)
 magpie provider refresh deepseek        # re-fetch it, and drop picks it no longer has (the TUI: m)
 magpie provider models openrouter free  # serve only the models it lists free, as they change (best: the newest of each family)
-magpie provider refresh-every relay 6h  # the gateway fetches its list every 6h (1d, 30m; off; at least 10m; a Remote magpie 10m, one under free or best 6h, unless set)
+magpie provider refresh-every relay 6h  # the gateway fetches its list every 6h (1d, 30m; off; at least 10m; a Remote magpie 10m, any other with a fetched list 6h, unless set)
 magpie provider auto-include relay 'gpt-*' 're:claude-.*'  # a newly listed model these match is exposed (none clears)
 magpie provider test deepseek           # one tiny request per API, with latency
 magpie provider key deepseek sk-…       # replace the key
@@ -672,7 +672,8 @@ at a URL on the gateway kept for an hour (the same key reads it), a video at
 `--model`). Left out, the one in Settings is used. One that isn't listed, or
 that a gateway key may not use, is refused with the models that may be used.
 
-WorkBuddy (China)'s daily check-in (签到) is pressed from the app's Usage card
+WorkBuddy's daily check-in (签到), in WorkBuddy (China) and, since its 5.12.5
+(plugin 0.2.71), WorkBuddy AI, is pressed from the app's Usage card
 (*Check in now*), `magpie accounts checkin`, or `c` on the TUI's Usage page,
 which checks in every account signed in on this computer at once; its
 WorkBuddy lines say how today's went. A shared magpie's accounts are checked
@@ -1077,6 +1078,28 @@ value makes a request local: a client behind a tunnel can write
 another (a tunnel into nginx with `X-Forwarded-For $remote_addr`) puts
 loopback in it for everyone.
 
+On loopback the gateway takes any token, since only this computer reaches
+it there. To ask a key of this computer's own programs too (another
+account on a shared computer, a container on the host's network), turn on
+**Settings → Network and sharing → Advanced → Require a key on this
+computer** (`magpie lan localkey on`; off by default). magpie makes a
+random key once, keeps it in its folder (`local-key`, readable by you
+alone), and writes it into every agent it connected, in its key or, for an
+agent it writes no key for, first in its address
+(`http://127.0.0.1:3425/local-…/v1`); its MCP router entries, the servers
+Codex is given through it, plugins (`MAGPIE_KEY`) and magpie's own
+commands send it too. A request on loopback is then answered only with that
+key or an enabled gateway key, on every route: the model APIs,
+`count_tokens`, `/v1/models`, quotas, the MCP router and plugins' paths. A
+request without one is refused 401, with a reason that names the setting.
+What carries a proof of its own is still answered without a key, as from
+another computer: the key and join pages, magpie's CA, an image link, an
+artifact's page and its runtime's calls, and `GET /` and `/v1`, which
+only say which magpie answers. Claude Code signed in with claude.ai is
+given the key while the setting is on, in place of its sign-in; connect
+it to its own account again after turning the setting off. Turning it off
+writes every agent back without the key.
+
 To let other computers in only from some addresses, list them as IPs and
 CIDR ranges in **Settings → Network and sharing → Allowed addresses**, or in
 `MAGPIE_ALLOW_IPS` (`203.0.113.7,10.0.0.0/8,2001:db8::/32`), which comes
@@ -1290,6 +1313,16 @@ the `ark-beta-systemone-api: true` header magpie adds on Ark's host, and its
 one decision model `doubao-seed-2-1-lite-260915`. The Coding and Agent
 Plans' paths don't serve it, so it bills as pay as you go.
 
+Perplexity's deciders are `perplexity-decision`: a Perplexity API key (made
+at console.perplexity.ai), asked at `https://api.perplexity.ai/v1/decisions`
+with `pplx-decider-v1.3` or `pplx-decider-flash-v1.3`. `/v1/systemone` sends
+them the state, the questions and `images` (as image parts of the state).
+An NVIDIA NIM provider (`integrate.api.nvidia.com`) decides with
+`perplexity-ai/pplx-decider-v1.3` on its own key with nothing to set; it
+takes text only, so an object state goes as its JSON text. A System One URL
+you give ending in `/systemone` or `/decisions` is asked as it is; any other
+has `/systemone` added.
+
 A Google Gemini provider with an AI Studio key (the `google` preset) decides
 with `google/gemini-decision-1` on Google's Decisions API, on the same keys.
 `/v1/systemone` sends it the state, the questions, and `images` and `audio`,
@@ -1442,6 +1475,9 @@ model isn't a Clef, a tool call or its output, another field such as
 `reasoning`) is refused with a 400 that names it, and nothing is sent. The
 other way, `/v1/systemone` with a model only the Decisions API serves
 (`openai/gpt-6-luna`) is asked there and answered as System One answers.
+A body in System One's shape (`state` and a map of `questions`, as
+Perplexity's SDK sends) is taken at `/v1/decisions` too, and answered as
+`/v1/systemone` answers it.
 
 ```sh
 curl localhost:3425/v1/decisions -H "Authorization: Bearer $MAGPIE_KEY" \
@@ -2695,8 +2731,12 @@ finds for a model two providers serve don't need it. Turned off, the gateway
 doesn't list or serve a group of your own, and the Routing groups page has no New
 group button; `magpie groups` still lists them.
 
-**Make first** sets the accounts' order. How much that order counts
-depends on the routing:
+**Make first** sets the accounts' order. Under Quota first, the default,
+it also sets the routing to In order, so the account made first takes the
+next request: Quota first would keep the requests on the account whose
+quota renews soonest, and a newly added account's windows, not started
+yet, renew last. A routing you picked yourself is kept. How much the order
+counts depends on the routing:
 
 | Routing | What the order decides |
 | --- | --- |
@@ -3473,10 +3513,12 @@ Its owner can let such a key be told the quotas of what it may use
 (#2216): the **Quotas** badge on the key's row (on hover; it reads
 *Quotas shown* while on), or `magpie gateway-key quotas <id> on` (`off`
 again, or no argument to see which). The four quota routes then tell it
-the cards of the providers whose every model it may use — a key held to
-some of a provider's models is told nothing of that provider, since the
-models it may not use spend the same quota — and of those only the
-accounts and keys it may use, account names and balances included. A
+the cards of the accounts and keys that serve a model it may use, by
+the model's id or through a routing group it may use (a key held to one
+model is told the cards of the accounts that serve that model, and of no
+other provider; one held to a group, only those of the accounts the
+group sends it on), and of those only the accounts and keys it may use,
+account names and balances included. A
 card it isn't told is refused a refresh (403 `gateway_key_held`), and a
 refresh that names none reads again only the cards it is told. A key
 told none of the cards is answered `/v1/magpie/quotas/cards` 403
@@ -4054,20 +4096,29 @@ asked this way; the update downloads as usual.
 
 ### Plugin links
 
-A plugin's author, or a page that lists plugins, can link to one:
+A plugin's author, a page that lists plugins, or the *Share* button on a
+plugin's detail sheet can link to one:
 
 ```
+https://usemagpie.ai/p/opencode-acme-auth
+https://usemagpie.ai/p/@magpie-community/opencode-zed-auth
+https://usemagpie.ai/p/github/owner/repo
 magpie://plugin?name=opencode-acme-auth
 magpie://plugin?name=%40magpie-community%2Fopencode-zed-auth
+magpie://plugin?name=github%3Aowner%2Frepo
 ```
 
-Opening one brings up magpie's Plugins on the package's sheet: its README,
-publisher, license and *Install*. Nothing is installed until you press
-*Install*. A package magpie's list doesn't have says that nobody at magpie
-has reviewed it. Only an npm package's name is taken (no version, path,
-git repository or URL), and a link that comes within two seconds of the
-last is dropped. `magpie import <link>` prints the package and the
-`magpie plugin add` command for it, and installs nothing.
+Opening a `usemagpie.ai/p/…` share link in a browser automatically launches
+the matching `magpie://plugin?name=…` link (with *Open in magpie* and
+*Download* buttons if the browser needs a click or magpie isn't installed).
+Opening the `magpie://plugin` link brings up magpie's Plugins on the
+plugin's sheet: its README, publisher, license and *Install*. Nothing is
+installed until you press *Install*. A plugin magpie's list doesn't have
+says that nobody at magpie has reviewed it. Only an npm package's name or
+`github:owner/repo` is taken (no version, ref, path, other git host or URL),
+and a link that comes within two seconds of the last is dropped.
+`magpie import <link>` prints the plugin and the `magpie plugin add` command
+for it, and installs nothing.
 
 A plugin's own page asks the same with `magpie.openPlugin(name)`
 ([Pages in the window](https://usemagpie.ai/docs/plugins#pages)).
@@ -4274,7 +4325,9 @@ The release targets and `make app` pack the UI's files into one zip first
 (`make assets-pack`, `build/assetpack`; embedded by `-tags packedassets`),
 which takes about 6 MB off each binary, and gzip the JSON snapshots the
 library's market and Codex's catalog ship with (`build/datapack`), about
-0.9 MB more. `make build`, `make cli` and the tests embed the tree as it is.
+0.9 MB more. The chat page's zip goes in with its text as Zstandard and
+without the KaTeX .woff and .ttf fonts no browser loads beside their .woff2
+(`build/chatpack`), about 0.6 MB more. `make build`, `make cli` and the tests embed the tree as it is.
 
 Linux needs `libgtk-3-dev` and `libwebkit2gtk-4.1-dev` for the app build
 (the Makefile adds the `gtk3` tag; with plain `go build`, pass `-tags gtk3`);
@@ -5406,6 +5459,9 @@ The gateway and usage:
 - `quotas.json` — the last allowance each account reported
 - `quota-history.json`, `balance-history.json` — allowance and balance
   readings over time, for the Usage page's charts
+- `quota-misses.json` — each account's stretches with no new allowance
+  reading and why (a failed read, a cached reading that stood in), for the
+  Usage page's charts
 - `usage-alerts.json` — the usage alerts already shown, so a restart
   doesn't show them again
 - `client-shapes.json` — the headers the gateway last let through for each

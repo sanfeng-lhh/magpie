@@ -21,12 +21,19 @@ magpie.plugin("sessions", (ctx) => {
   let agent = "";
   try { agent = localStorage.getItem("magpie.sessionsAgent") || ""; } catch {}
   let query = "";
+  // ownWords searches only what the user typed in each turn, not the system
+  // prompt, the history sent again, replies, tool output or the calls an
+  // agent makes for itself (choco9527 on Discord: a team's 12.7k gateway
+  // sessions all held a word their system prompt did). The field's menu
+  // turns it on; it stays on.
+  let ownWords = false;
+  try { ownWords = localStorage.getItem("magpie.sessionsOwnWords") === "1"; } catch {}
   // The filter also finds a session by what was said in it: the server
   // reads the agent's conversations a moment after the last keystroke, and
   // a new keystroke cancels the read it was on (YOU on Discord: a session
   // the gateway recorded is named ses_…, and its words are how it is
   // remembered). found is that search, for one agent and one query.
-  let found = null;       // { agent, needle, hits: Map(id -> hit), busy, cut, unread, searched, total, error }
+  let found = null;       // { agent, needle, own, hits: Map(id -> hit), busy, cut, unread, searched, total, error }
   let searchCtl = null;
   let searchT = 0;
   // elsewhere is the same words in every other agent's sessions, from
@@ -135,6 +142,18 @@ magpie.plugin("sessions", (ctx) => {
   // page when the agent or the filter changes.
   const SM_PAGE = 100;
   const drawnIn = new Map();
+  // The server gives an agent's newest SM_LOAD sessions first, and the next
+  // ones when the reader scrolls to the end of the list or asks for them
+  // (choco9527 on Discord: ~12,000 gateway sessions were all read and sent
+  // each time the page opened). A filter, and a session opened from another
+  // page, ask for every one: what they match or open can be any of them.
+  const SM_LOAD = 500;
+  let everyOf = "";  // the agent whose every session is asked for
+  let olderBusy = false;
+  const askAll = (a) => !!query.trim() || (!!a && everyOf === a);
+  const manageURL = (a, n, from) => "sessions/manage?agent=" + encodeURIComponent(a) +
+    (askAll(a) ? "" : "&limit=" + Math.max(SM_LOAD, n || 0) + (from ? "&offset=" + from : ""));
+  const sessionsOf = (d) => (d?.sessions || []).map((s) => ({ ...s, models: s.models || [] }));
   // The folders are drawn a page at a time too, under FOLDERS in drawnIn:
   // an app that runs Codex once per picture in a folder of its own left
   // 11,358 folders of one session each, and drawing them all made 114,000
@@ -213,9 +232,9 @@ magpie.plugin("sessions", (ctx) => {
     fillT = setTimeout(async () => {
       if (n !== loading || view !== "sessions") return;
       let d;
-      try { d = await api("sessions/manage?agent=" + encodeURIComponent(was)); } catch { return fillSoon(); }
+      try { d = await api(manageURL(was, data.sessions.length)); } catch { return fillSoon(); }
       if (n !== loading || !data || data.agent !== was || d?.agent !== was) return;
-      data = { ...data, ...d, agents: d?.agents || [], sessions: (d?.sessions || []).map((s) => ({ ...s, models: s.models || [] })), trash: d?.trash || [], agent: was };
+      data = { ...data, ...d, agents: d?.agents || [], sessions: sessionsOf(d), trash: d?.trash || [], agent: was };
       if (view === "sessions" && !trashOn) redrawList(); // the pages shown stay
       fillSoon();
     }, 1500);
@@ -224,12 +243,17 @@ magpie.plugin("sessions", (ctx) => {
   async function load(name) {
     const n = ++loading;
     clearTimeout(fillT);
+    olderBusy = false;
     if (!data) draw();
+    const want = name ?? agent;
+    if (everyOf !== want) everyOf = "";
     try {
-      const d = await api("sessions/manage?agent=" + encodeURIComponent(name ?? agent));
+      // as many as the reader has loaded of this agent's, a first page of
+      // another's
+      const d = await api(manageURL(want, data?.agent === want ? data.sessions?.length : 0));
       if (n !== loading) return;
       // models may be null for a session that spent nothing
-      data = { ...d, agents: d?.agents || [], sessions: (d?.sessions || []).map((s) => ({ ...s, models: s.models || [] })), trash: d?.trash || [], agent: d?.agent || "" };
+      data = { ...d, agents: d?.agents || [], sessions: sessionsOf(d), trash: d?.trash || [], agent: d?.agent || "" };
       failed = "";
       talks.clear(); // read again when shown: a session may have gone on
       if (agent !== d.agent) { agent = d.agent; picked.clear(); }
@@ -240,6 +264,39 @@ magpie.plugin("sessions", (ctx) => {
     }
     if (view === "sessions") { draw(); speedsOn(); }
     if (n === loading) fillSoon();
+  }
+
+  // older adds the agent's next SM_LOAD sessions under those loaded, or
+  // every one left (all); only the list is drawn again, so the filter keeps
+  // its focus and the pages drawn stay
+  async function older(all) {
+    if (olderBusy || !data?.more || !data.sessions) return;
+    olderBusy = true;
+    const n = loading, was = data.agent, from = data.sessions.length;
+    if (all) everyOf = was;
+    page?.querySelector(".sm-older")?.setAttribute("disabled", "");
+    let d = null;
+    try { d = await api(all ? manageURL(was) : manageURL(was, SM_LOAD, from)); } catch {}
+    if (n !== loading || !data || data.agent !== was) return;
+    olderBusy = false;
+    if (d?.agent === was) {
+      const rows = sessionsOf(d);
+      let sessions = rows;
+      if (!all) {
+        // what came in since is in both; the first stays
+        const have = new Set(data.sessions.map((s) => s.id));
+        sessions = [...data.sessions, ...rows.filter((s) => !have.has(s.id))];
+      }
+      data = { ...data, agents: d.agents || data.agents, sessions, total: d.total, more: !!d.more };
+    }
+    if (view === "sessions" && !trashOn) redrawList();
+    fillSoon();
+  }
+
+  // the end of the list coming into sight as the reader scrolls loads more
+  function olderNear() {
+    const b = !olderBusy && data?.more && page?.querySelector(".sm-older");
+    if (b && b.getBoundingClientRect().top < innerHeight + 400) older();
   }
 
   // reveal: the Sessions page, from the Usage page's list (#752):
@@ -255,6 +312,7 @@ magpie.plugin("sessions", (ctx) => {
     }
     trashOn = false;
     if (s.id) {
+      everyOf = agent; // the session can be past the first page
       clearTimeout(typeT);
       typed = null;
       query = "";
@@ -283,7 +341,7 @@ magpie.plugin("sessions", (ctx) => {
 
   const current = () => data?.agents.find((a) => a.agent === data.agent);
   // the search of what was said, when it is of the agent and words shown
-  const search = () => found && found.agent === data?.agent && found.needle === needleOf(query) ? found : null;
+  const search = () => found && found.agent === data?.agent && found.needle === needleOf(query) && found.own === ownWords ? found : null;
   const hitOf = (s) => search()?.hits.get(s.id);
   const shown = () => {
     const q = query.trim().toLowerCase();
@@ -301,6 +359,7 @@ magpie.plugin("sessions", (ctx) => {
     drawnIn.clear();
     searchSoon(now);
     redrawList();
+    if (query.trim() && data?.more) older(true);
   }
 
   // searchSoon searches what was said for the filter's words, a moment on
@@ -316,14 +375,14 @@ magpie.plugin("sessions", (ctx) => {
       return;
     }
     elseSoon(needle, 0, now);
-    if (found && found.agent === data.agent && found.needle === needle && !found.busy && !found.error) return;
+    if (found && found.agent === data.agent && found.needle === needle && found.own === ownWords && !found.busy && !found.error) return;
     searchCtl?.abort();
     searchCtl = null;
-    const mine = found = { agent: data.agent, needle, hits: new Map(), busy: true };
+    const mine = found = { agent: data.agent, needle, own: ownWords, hits: new Map(), busy: true };
     searchT = setTimeout(async () => {
       const ctl = searchCtl = new AbortController();
       try {
-        const r = await api(`sessions/search?agent=${encodeURIComponent(mine.agent)}&q=${encodeURIComponent(needle)}`, undefined, undefined, ctl.signal);
+        const r = await api(`sessions/search?agent=${encodeURIComponent(mine.agent)}&q=${encodeURIComponent(needle)}${mine.own ? "&only=typed" : ""}`, undefined, undefined, ctl.signal);
         if (found !== mine) return;
         found = { ...mine, busy: false, hits: new Map((r?.hits || []).map((h) => [h.id, h])), cut: !!r?.cut, unread: !!r?.unread, searched: r?.searched || 0, total: r?.total || 0 };
       } catch (e) {
@@ -347,30 +406,30 @@ magpie.plugin("sessions", (ctx) => {
       return;
     }
     const shown = data?.agent || "";
-    if (!again && elsewhere?.needle === needle && elsewhere.agent === shown && !elsewhere.error) return;
+    if (!again && elsewhere?.needle === needle && elsewhere.agent === shown && elsewhere.own === ownWords && !elsewhere.error) return;
     elseCtl?.abort();
     elseCtl = null;
-    const mine = elsewhere = again ? elsewhere : { needle, agent: shown, hits: [], busy: true };
+    const mine = elsewhere = again ? elsewhere : { needle, agent: shown, own: ownWords, hits: [], busy: true };
     elseT = setTimeout(async () => {
       const ctl = elseCtl = new AbortController();
       try {
-        const r = await api(`sessions/said?q=${encodeURIComponent(needle)}&not=${encodeURIComponent(mine.agent)}&limit=${ELSE_MORE}`, undefined, undefined, ctl.signal);
+        const r = await api(`sessions/said?q=${encodeURIComponent(needle)}&not=${encodeURIComponent(mine.agent)}&limit=${ELSE_MORE}${mine.own ? "&only=typed" : ""}`, undefined, undefined, ctl.signal);
         if (elsewhere !== mine) return;
-        elsewhere = { needle, agent: mine.agent, busy: false, hits: r?.hits || [], indexed: r?.indexed || 0, total: r?.total || 0, listing: !!r?.listing };
+        elsewhere = { needle, agent: mine.agent, own: mine.own, busy: false, hits: r?.hits || [], indexed: r?.indexed || 0, total: r?.total || 0, listing: !!r?.listing };
         if ((elsewhere.listing || elsewhere.indexed < elsewhere.total) && again < 40) {
           const now = elsewhere;
           elseT = setTimeout(() => { if (elsewhere === now) { elsewhere = { ...now }; elseSoon(needle, again + 1); } }, 3000);
         }
       } catch (e) {
         if (ctl.signal.aborted || elsewhere !== mine) return;
-        elsewhere = { needle, agent: mine.agent, busy: false, hits: [], error: e.message };
+        elsewhere = { needle, agent: mine.agent, own: mine.own, busy: false, hits: [], error: e.message };
       }
       if (elseCtl === ctl) elseCtl = null;
       if (view === "sessions" && !trashOn) redrawList();
     }, again || now ? 0 : SEARCH_WAIT);
   }
   // the search elsewhere of the words and agent shown
-  const elseOf = () => elsewhere && data && elsewhere.needle === needleOf(query) && elsewhere.agent === data.agent ? elsewhere : null;
+  const elseOf = () => elsewhere && data && elsewhere.needle === needleOf(query) && elsewhere.agent === data.agent && elsewhere.own === ownWords ? elsewhere : null;
 
   // elseBox is the sessions of other agents that said what was searched
   // for; a click shows the conversation at the words
@@ -743,6 +802,28 @@ magpie.plugin("sessions", (ctx) => {
       if (e.key === "Enter") filterBy(q.value, true);
       else if (e.key === "Escape" && q.value) { e.stopPropagation(); q.value = ""; filterBy("", true); }
     };
+    // what the search looks at: a menu beside the field, marked while it
+    // looks only at what the user typed
+    const opts = el("button", "text sm-find-opts" + (ownWords ? " on" : ""));
+    opts.type = "button";
+    opts.hidden = trashOn;
+    opts.title = t("Search options");
+    opts.setAttribute("aria-label", t("Search options"));
+    opts.setAttribute("aria-haspopup", "menu");
+    opts.setAttribute("aria-expanded", "false");
+    opts.append(svg(PREFS_GLYPH, 13, 1.4));
+    opts.onclick = (e) => {
+      e.stopPropagation();
+      if (opts.classList.contains("open")) return closeProtoMenu();
+      openProtoMenu(opts, [{ v: "own", name: "Only what I typed", ticked: ownWords }], null, () => {
+        ownWords = !ownWords;
+        try { localStorage.setItem("magpie.sessionsOwnWords", ownWords ? "1" : "0"); } catch {}
+        drawnIn.clear();
+        searchSoon(true);
+        draw();
+        page.querySelector(".sm-find-opts")?.focus({ preventScroll: true });
+      }, "Search sessions", "sess-menu");
+    };
     const sel = el("button", "text sm-select" + (selecting ? " on" : ""), t(selecting ? "Done" : "Select"));
     sel.type = "button";
     sel.setAttribute("aria-pressed", String(selecting));
@@ -783,7 +864,7 @@ magpie.plugin("sessions", (ctx) => {
       if (go.classList.contains("open")) return closeProtoMenu();
       openProtoMenu(go, to.map((v) => ({ v, name: at[v][2], note: where(at[v][0]) })), null, (v, ev) => reach(ev, v), "Settings", "sess-menu", "right");
     };
-    h.append(q, sel, tr, go);
+    h.append(q, opts, sel, tr, go);
     return h;
   }
 
@@ -1129,6 +1210,13 @@ magpie.plugin("sessions", (ctx) => {
     }
     if (rest.length) tree.append(othersBox(rest, restTops, q));
     if (others) tree.append(others);
+    if (data.more) {
+      const b = el("button", "text sess-page-more sm-older", t("Show older sessions"));
+      b.type = "button";
+      b.disabled = olderBusy;
+      b.onclick = (e) => { e.stopPropagation(); older(); };
+      tree.append(b);
+    }
     toFocus();
   }
 
@@ -1737,7 +1825,9 @@ magpie.plugin("sessions", (ctx) => {
   // by its id
   // iconItems gives each agent in the menu just opened its icon, as its button has
   const iconItems = (opts) => document.querySelectorAll(".proto-menu .pm-item").forEach((b, i) => opts[i]?.icon && b.firstChild.after(icon(opts[i].icon)));
-  const agentOf = (id) => data?.agents.find((x) => x.agent === id) || { agent: id, name: id, icon: id };
+  // A carry target may have no tab when only the source can be read.
+  const agentOf = (id) => data?.agents.find((x) => x.agent === id)
+    || data?.reads?.found?.find((x) => x.agent === id) || { agent: id, name: id, icon: id };
   // carryAgent is the agent a carry goes to, as its menu and details name
   // it: a Claude Code session goes on between plain claude and
   // claude-magpie, the same Claude Code, so each goes by the command that
@@ -1790,6 +1880,7 @@ magpie.plugin("sessions", (ctx) => {
   function carryOver(s, to, open, btn) {
     const agent = agentOf(to).name;
     api("sessions/carry", { agent: s.agent, id: s.id, to, open }).then((r) => {
+      if (r.canceled) return;
       if (open) status(t("Made a new {agent} session from this one, opening in session terminal", { agent }), "ok");
       else copy(r.command, t("Command"), btn, t("Made a new {agent} session from this one, and copied the command that opens it", { agent }));
     }, (err) => status(err.message, "err"));
@@ -2471,7 +2562,10 @@ magpie.plugin("sessions", (ctx) => {
   ctx.slots.add("page", {
     key: "sessions",
     title: "Sessions",
-    mount(main) { page = main; },
+    mount(main) {
+      page = main;
+      main.addEventListener("scroll", olderNear, { passive: true });
+    },
     open: () => load(),
     relang: () => load(),
     reveal,

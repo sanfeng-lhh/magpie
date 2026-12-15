@@ -22,6 +22,7 @@ func TestSettingsSaveKeepsCorruptFile(t *testing.T) {
 		{"/api/settings/quota-left", `{"on":true}`},
 		{"/api/settings/panel-art", `{"hidden":true}`},
 		{"/api/settings/savings", `{"on":false}`},
+		{"/api/settings/claude-code-download", `{"on":false}`},
 		{"/api/plugin-pages/fold", `{"folded":true}`},
 		{"/api/nav/fold", `{"group":"models","folded":true}`},
 		{"/api/providers/groups", `{"groups":[{"id":"g1","name":"Relays","members":["relay"]}]}`},
@@ -123,6 +124,7 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 		PickedModels:            map[string][]string{"opencode": {"p/m"}},
 		OwnModelsHidden:         []string{"dsh"},
 		OwnModelsShown:          []string{"codex"},
+		PickerTiersHidden:       []string{"claude"},
 		PicksJoin:               []string{"opencode"},
 		OrderedModels:           map[string][]string{"codex": {"group/g", "p/n"}},
 		FastPicks:               map[string][]string{"codex": {"p/n"}},
@@ -206,6 +208,7 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 		CodexPredictions:        "off",
 		CodexSuggestions:        "fake/m1",
 		CodexAutoReview:         "fake/m1",
+		CodexImages:             "session",
 		CodexSubagentModel:      "codex/gpt-6-astra",
 		CodexServiceTier:        "priority",
 		CodexClient:             "desktop",
@@ -291,6 +294,7 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 	was.RedactModelDevice = "1"                       // Privacy's Advanced › the GPU the model runs on, set by its own route
 	was.Name = "Tokyo box"                            // Network and sharing's Advanced › Name, sent by its own row alone
 	was.Tunnels = true                                // Network and sharing's Advanced › Answer tunnels on this computer, settings/tunnels
+	was.LocalKey = true                               // Network and sharing's Advanced › Require a key on this computer, settings/localkey
 	was.TimeZone = "Asia/Tokyo"                       // Settings > Usage's Advanced › Time zone, sent by its own row alone
 	was.QuotaEvery = 15                               // Settings > Usage's Advanced › Background refresh, settings/quota-every
 	// Privacy's Advanced › how long and how much recorded gateway
@@ -321,6 +325,8 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 	was.NoGroupTokens = true  // a group's Tokens row's Hide this line, settings/group-tokens
 	was.OpenInTray = true     // General's Advanced Show window when magpie opens, settings/open-window
 	was.TranslateOK = true    // the listings' Translate, and Translation's Automatic, each sent alone (freefcw on X)
+	// the Claude subscription's Advanced › Download Claude Code automatically, settings/claude-code-download
+	was.ClaudeCodeNoDownload = true
 	if err := settings.Save(was); err != nil {
 		t.Fatal(err)
 	}

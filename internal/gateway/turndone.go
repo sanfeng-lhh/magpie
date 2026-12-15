@@ -228,12 +228,25 @@ func (s *toolScan) add(p []byte) {
 	// tail and piece are read joined; an event's piece fits on the stack.
 	// Both were copied to the heap on every write, ~2 allocations an event.
 	var buf [1024]byte
-	b := buf[:0]
-	if s.tailN+len(p) > len(buf) {
-		b = make([]byte, 0, s.tailN+len(p))
+	if s.tailN+len(p) <= len(buf) {
+		b := append(append(buf[:0], s.tail[:s.tailN]...), p...)
+		s.see(scanReply(b), b)
+		s.tailN = copy(s.tail[:], b[len(b)-min(len(b), toolScanTail):])
+		return
 	}
-	b = append(append(b, s.tail[:s.tailN]...), p...)
-	says := scanReply(b)
+	// a longer piece is read where it is, and joined to the tail only as
+	// far as a mark begun in the tail reaches: it was copied whole with
+	// the tail into a buffer of its size (~90 KB of a long reply's, and
+	// two copies of each read). Each mark is read in one or the other
+	// with what it is read with joined, its spaces aside.
+	w := append(append(buf[:0], s.tail[:s.tailN]...), p[:2*toolScanTail]...)
+	s.see(scanReply(w), w)
+	s.see(scanReply(p), p)
+	s.tailN = copy(s.tail[:], p[len(p)-toolScanTail:])
+}
+
+// see notes what scanReply found in b, and b's end of the reply.
+func (s *toolScan) see(says replySays, b []byte) {
 	s.saw = s.saw || says&saysTool != 0
 	if !s.cut && says&saysCut != 0 {
 		s.cut, s.ended = true, true
@@ -242,7 +255,6 @@ func (s *toolScan) add(p []byte) {
 		s.ended = says&saysEnd != 0 || bodyHas(b, "data: [DONE]") || bodyHas(b, "data:[DONE]") ||
 			bodyHas(b, "event: message_stop") || bodyHas(b, "event:message_stop")
 	}
-	s.tailN = copy(s.tail[:], b[len(b)-min(len(b), toolScanTail):])
 }
 
 // replySays is what scanReply found in a piece of a reply.
